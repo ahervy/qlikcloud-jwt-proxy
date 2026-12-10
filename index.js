@@ -3,17 +3,26 @@ import 'dotenv/config';
 import crypto from 'crypto';
 import express from 'express';
 import session from 'express-session';
-import cookieParser from 'cookie-parser';
-import { parse as parseCookie } from 'cookie';
 import RedisStore from 'connect-redis';
 import { createClient } from 'redis';
 import compression from 'compression';
 import { generators } from 'openid-client';
 import jsonwebtoken from 'jsonwebtoken';
-import WebSocket, { WebSocketServer } from 'ws';
+import WebSocket from 'ws';
 import { dirname, join } from 'path';
 import { fileURLToPath } from 'url';
 import { createIdpClient, takeLoginState, validateIdpCallback } from './oidc.js';
+import {
+  buildUpstreamUrl,
+  createEngineProxy,
+  getCsrfToken,
+  getQlikCookieFromSession,
+  getQlikCookieFromSocket,
+  logAuthenticationFailure,
+  normalizeTenantHost,
+  shouldRetryInteractively,
+  startAuthenticatedSession,
+} from './proxy.js';
 
 // This example authenticates users through an OpenID Connect provider,
 // then exchanges a signed JWT for a Qlik Cloud session cookie.
@@ -25,7 +34,11 @@ const env = process.env;
 
 // Configuration
 const port = Number(env.PORT || 3000);
+// Listen on the loopback interface only, so other hosts on the network cannot
+// reach the proxy. Set HOST=0.0.0.0 only when running inside a container.
+const host = env.HOST || '127.0.0.1';
 const appBaseUrl = removeTrailingSlash(env.APP_BASE_URL || `http://localhost:${port}`);
+const appOrigin = new URL(appBaseUrl).origin;
 const qlikWebId = env.WEB_INTEGRATION_ID;
 const idpScope = env.IDP_SCOPE || 'openid email profile';
 
@@ -102,8 +115,8 @@ app.get('/session', (req, res) => {
 
 // Authentication Routes
 // Login starts with a silent SSO attempt (prompt=none).
-// If the IdP requires user interaction, the callback starts a second
-// authorization request without prompt=none to display the login page.
+// If the IdP reports that user interaction is required, the callback starts
+// one interactive authorization request to display the login page.
 app.get('/login', (req, res) => startLogin(req, res, 'none'));
 
 app.get('/login/callback', async (req, res) => {
@@ -118,9 +131,16 @@ app.get('/login/callback', async (req, res) => {
     }
 
     if (error) {
-      // prompt=none is a silent SSO probe; IdP errors fall back to interactive
-      // login with a new state and PKCE challenge.
-      startLogin(req, res);
+      // Fall back to interactive login only once, after a silent attempt that
+      // needs user interaction. Other errors, or an error from the interactive
+      // attempt, end the login instead of redirecting in a loop.
+      if (shouldRetryInteractively(loginState.prompt, error)) {
+        startLogin(req, res);
+        return;
+      }
+
+      logAuthenticationFailure('IdP authorization failed', { errorCode: error });
+      res.status(401).send('The identity provider returned an error. Check the application logs for details.');
       return;
     }
 
@@ -133,7 +153,10 @@ app.get('/login/callback', async (req, res) => {
     try {
       idToken = await validateIdpCallback(idpClient, authConfig.redirectUri, code, state, loginState);
     } catch (err) {
-      console.error('IdP token exchange or validation failed:', err.message);
+      logAuthenticationFailure('IdP token exchange or validation failed', {
+        errorCode: err?.error,
+        status: err?.response?.statusCode,
+      });
       res.status(502).send('The identity provider token exchange or validation failed.');
       return;
     }
@@ -148,16 +171,29 @@ app.get('/login/callback', async (req, res) => {
       return;
     }
 
-    const qlikJwt = createQlikJwt(idToken.email, idToken.name || idToken.email, idToken.sub);
-    const qlikSession = await exchangeJwtForQlikCookie(qlikJwt);
+    let qlikSession;
+    try {
+      const qlikJwt = createQlikJwt(idToken.email, idToken.name || idToken.email, idToken.sub);
+      qlikSession = await exchangeJwtForQlikCookie(qlikJwt);
+    } catch (err) {
+      logAuthenticationFailure('Qlik session creation failed', { status: err?.status });
+      res.status(500).send('Login callback failed.');
+      return;
+    }
 
     // Store only the Qlik session cookie. The IdP token is no longer needed
     // after creating the Qlik session and should not be kept in Redis.
     // Encoding preserves cookie separators through session serialization.
-    req.session.qlikSession = encodeURIComponent(qlikSession);
+    try {
+      await startAuthenticatedSession(req, { qlikSession: encodeURIComponent(qlikSession) });
+    } catch {
+      console.error('Failed to create the authenticated session.');
+      res.status(500).send('Failed to create the application session.');
+      return;
+    }
     res.redirect(appBaseUrl);
-  } catch (err) {
-    console.error(err);
+  } catch {
+    console.error('Login callback failed.');
     res.status(500).send('Login callback failed.');
   }
 });
@@ -165,6 +201,12 @@ app.get('/login/callback', async (req, res) => {
 // Qlik HTTP Proxy Routes
 app.get('/single/*', async (req, res) => {
   try {
+    const upstreamUrl = buildUpstreamUrl(qlikConfig.tenantUri, req.originalUrl, '/single/');
+    if (!upstreamUrl) {
+      sendPathNotAllowed(res);
+      return;
+    }
+
     const qlikCookie = getQlikCookieFromSession(req.session);
     if (!qlikCookie) {
       sendNoSession(res);
@@ -179,7 +221,6 @@ app.get('/single/*', async (req, res) => {
 
     // Qlik requires CSRF and web integration IDs on embedded content URLs even
     // though the session cookie is also forwarded by the proxy.
-    const upstreamUrl = new URL(`https://${qlikConfig.tenantUri}${req.originalUrl}`);
     upstreamUrl.searchParams.set('qlik-csrf-token', csrfToken);
     upstreamUrl.searchParams.set('qlik-web-integration-id', qlikWebId);
 
@@ -195,12 +236,18 @@ app.get('/single/*', async (req, res) => {
 
 app.get('/api/v1/*', async (req, res) => {
   try {
+    const upstreamUrl = buildUpstreamUrl(qlikConfig.tenantUri, req.originalUrl, '/api/v1/');
+    if (!upstreamUrl) {
+      sendPathNotAllowed(res);
+      return;
+    }
+
     const qlikCookie = getQlikCookieFromSession(req.session);
     // Some Qlik API endpoints are public while others require a Qlik session.
     // Forward the stored Qlik session cookie when it exists. If no session
     // exists, forward the request without a cookie and let Qlik Cloud return the
     // appropriate public response or authorization error.
-    const upstream = await fetch(`https://${qlikConfig.tenantUri}${req.originalUrl}`, {
+    const upstream = await fetch(upstreamUrl, {
       headers: qlikCookie ? { cookie: qlikCookie } : {},
     });
 
@@ -222,12 +269,12 @@ app.options('/*', (req, res) => {
   res.status(200).end();
 });
 
-const server = app.listen(port, () => {
+const server = app.listen(port, host, () => {
   // URL.host excludes credentials and query parameters from REDIS_URL.
   const redisEndpoint = env.REDIS_URL
     ? new URL(env.REDIS_URL).host
     : `${env.REDIS_HOST || 'localhost'}:${env.REDIS_PORT || 6379}`;
-  console.log(`Qlik JWT proxy running at ${appBaseUrl}`);
+  console.log(`Qlik JWT proxy running at ${appBaseUrl} (listening on ${host}:${port})`);
   console.log(`  Tenant:   ${qlikConfig.tenantUri}`);
   console.log(`  IdP:      ${idpClient.issuer.metadata.authorization_endpoint}`);
   console.log(`  Callback: ${authConfig.redirectUri}`);
@@ -235,49 +282,18 @@ const server = app.listen(port, () => {
 });
 
 // Qlik Websocket Proxy
-const wss = new WebSocketServer({ server });
-
-wss.on('connection', async (ws, req) => {
-  try {
-    const qlikCookie = await getQlikCookieFromSocket(req);
-    const csrfToken = getCsrfToken(qlikCookie);
-    // Qlik engine websocket URLs include the app id in /app/:appId.
-    const appId = req.url?.match(/^\/app\/([^?]+)/)?.[1];
-
-    if (!qlikCookie || !csrfToken || !appId) {
-      ws.close(1008, 'Missing Qlik session.');
-      return;
-    }
-
-    const qlikWebSocket = new WebSocket(`wss://${qlikConfig.tenantUri}/app/${appId}?qlik-csrf-token=${csrfToken}`, {
+// Engine websockets are accepted only from APP_BASE_URL's origin and only for
+// /app/<appId> paths. See proxy.js for the message relay.
+server.on('upgrade', createEngineProxy({
+  appOrigin,
+  getQlikCookie: (req) => getQlikCookieFromSocket(req, store, env.SESSION_SECRET),
+  connectUpstream: (appPath, qlikCookie) => {
+    const csrfToken = encodeURIComponent(getCsrfToken(qlikCookie));
+    return new WebSocket(`wss://${qlikConfig.tenantUri}/app/${appPath}?qlik-csrf-token=${csrfToken}`, {
       headers: { cookie: qlikCookie },
     });
-
-    qlikWebSocket.on('error', (err) => {
-      console.error(err);
-      ws.close(1011, 'Qlik websocket failed.');
-    });
-
-    // Browser messages can arrive before Qlik's websocket opens; wait once so
-    // the first engine message is not lost or reordered.
-    let isOpened = false;
-    const openPromise = new Promise((resolve) => qlikWebSocket.on('open', resolve));
-
-    ws.on('message', async (data) => {
-      if (!isOpened) {
-        await openPromise;
-        isOpened = true;
-      }
-      qlikWebSocket.send(data.toString());
-    });
-
-    ws.on('close', () => qlikWebSocket.close());
-    qlikWebSocket.on('message', (data) => ws.send(data.toString()));
-  } catch (err) {
-    console.error(err);
-    ws.close(1011, 'Proxy websocket failed.');
-  }
-});
+  },
+}));
 
 // Helpers
 function startLogin(req, res, prompt) {
@@ -299,7 +315,9 @@ function startLogin(req, res, prompt) {
     params.prompt = prompt;
   }
 
-  req.session.pendingLogin = { state, codeVerifier, nonce };
+  // The prompt is kept so the callback can tell a silent attempt from an
+  // interactive one.
+  req.session.pendingLogin = { state, codeVerifier, nonce, prompt };
   res.redirect(idpClient.authorizationUrl(params));
 }
 
@@ -331,7 +349,8 @@ async function exchangeJwtForQlikCookie(token) {
   });
 
   if (!resp.ok) {
-    throw new Error(`Qlik JWT session request failed with status ${resp.status}: ${await resp.text()}`);
+    await resp.body?.cancel();
+    throw Object.assign(new Error('Qlik JWT session request failed.'), { status: resp.status });
   }
 
   const cookies = getSetCookieHeaders(resp.headers);
@@ -358,47 +377,17 @@ function splitCombinedSetCookieHeader(value) {
   return value ? value.split(/,(?=\s*[^;,]+=)/) : [];
 }
 
-function getQlikCookieFromSession(sessionData) {
-  return sessionData?.qlikSession ? decodeURIComponent(sessionData.qlikSession) : '';
-}
-
-async function getQlikCookieFromSocket(req) {
-  const appCookie = req.headers.cookie && parseCookie(req.headers.cookie)['connect.sid'];
-  if (!appCookie) {
-    return '';
-  }
-
-  // Websocket upgrades bypass Express middleware, so the signed session cookie
-  // must be verified manually before loading the matching Redis session.
-  const sessionId = cookieParser.signedCookie(appCookie, env.SESSION_SECRET);
-  if (!sessionId) {
-    return '';
-  }
-
-  return getQlikCookieFromSession(await getSessionFromStore(sessionId));
-}
-
-function getSessionFromStore(sessionId) {
-  return new Promise((resolve, reject) => {
-    store.get(sessionId, (err, sessionData) => {
-      if (err) {
-        reject(err);
-        return;
-      }
-      resolve(sessionData);
-    });
-  });
-}
-
-function getCsrfToken(cookieString) {
-  return parseCookie(cookieString || '')._csrfToken;
-}
-
 async function proxyPublicAsset(req, res, assetType) {
   try {
+    const upstreamUrl = buildUpstreamUrl(qlikConfig.tenantUri, req.originalUrl, `/${assetType}/`);
+    if (!upstreamUrl) {
+      sendPathNotAllowed(res);
+      return;
+    }
+
     // Static Qlik assets do not use the stored Qlik session cookie, but they
     // still need to be served through this origin for the embedded experience.
-    const upstream = await fetch(`https://${qlikConfig.tenantUri}${req.originalUrl}`);
+    const upstream = await fetch(upstreamUrl);
     setCors(res);
     res.set('Content-Type', upstream.headers.get('content-type'));
     await sendUpstream(res, upstream);
@@ -417,6 +406,10 @@ async function sendUpstream(res, upstream) {
 function sendNoSession(res) {
   setCors(res);
   res.status(401).send('No web application session or Qlik session cookie.');
+}
+
+function sendPathNotAllowed(res) {
+  res.status(404).send('Path is outside the proxied Qlik routes.');
 }
 
 function setCors(res) {
@@ -443,10 +436,6 @@ function buildRedisOptions() {
   }
 
   return options;
-}
-
-function normalizeTenantHost(value) {
-  return removeTrailingSlash(value || '').replace(/^https?:\/\//, '');
 }
 
 function removeTrailingSlash(value) {

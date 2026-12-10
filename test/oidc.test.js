@@ -15,14 +15,14 @@ const state = 'test-state';
 const loginState = { codeVerifier: 'test-code-verifier', nonce: 'test-nonce' };
 
 test('consumes login state only from the browser session that started it', () => {
-  const browserSession = { pendingLogin: { state, ...loginState } };
+  const browserSession = { pendingLogin: { state, ...loginState, prompt: 'none' } };
   const otherBrowserSession = {};
 
   assert.equal(takeLoginState(otherBrowserSession, state), null);
   assert.equal(takeLoginState(browserSession, 'different-state'), null);
   assert.ok(browserSession.pendingLogin);
 
-  assert.deepEqual(takeLoginState(browserSession, state), loginState);
+  assert.deepEqual(takeLoginState(browserSession, state), { ...loginState, prompt: 'none' });
   assert.equal(browserSession.pendingLogin, undefined);
   assert.equal(takeLoginState(browserSession, state), null);
 });
