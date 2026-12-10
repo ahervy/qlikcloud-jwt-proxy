@@ -35,5 +35,5 @@ export function takeLoginState(session, returnedState) {
   }
 
   delete session.pendingLogin;
-  return { codeVerifier: pendingLogin.codeVerifier, nonce: pendingLogin.nonce };
+  return { codeVerifier: pendingLogin.codeVerifier, nonce: pendingLogin.nonce, prompt: pendingLogin.prompt };
 }
