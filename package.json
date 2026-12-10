@@ -7,8 +7,11 @@
   "scripts": {
   "start": "node index.js",
   "dev": "node --watch index.js",
-  "check": "node --check index.js && node --check oidc.js",
+  "check": "node --check index.js && node --check oidc.js && node --check proxy.js",
   "test": "node --test"
+  },
+  "engines": {
+    "node": "22.x || 24.x"
   },
   "keywords": [],
   "author": "",

@@ -14,7 +14,7 @@
     const qlikEmbedScript = document.createElement("script");
     qlikEmbedScript.crossOrigin = "anonymous";
     qlikEmbedScript.type = "application/javascript";
-    qlikEmbedScript.src = "https://cdn.jsdelivr.net/npm/@qlik/embed-web-components";
+    qlikEmbedScript.src = "https://cdn.jsdelivr.net/npm/@qlik/embed-web-components@1/dist/index.min.js";
     qlikEmbedScript.dataset.host = window.location.origin;
     document.head.appendChild(qlikEmbedScript);
   </script>
@@ -87,14 +87,8 @@
       }
 
       renderIframe();
-      openWebSocket();
+      renderSheet();
     });
-
-    async function openWebSocket() {
-      const wsProtocol = window.location.protocol === "https:" ? "wss" : "ws";
-      const backendWebSocket = new WebSocket(`${wsProtocol}://${window.location.host}/app/${appSettings.appId}?proxy=true`);
-      backendWebSocket.addEventListener("open", () => renderSheet());
-    }
 
     function createGrid(querySelector, columns, rows) {
       const gridContainer = document.querySelector(querySelector);
